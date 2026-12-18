@@ -7,6 +7,8 @@
 #               1) 源镜像                        -> 目标仓库名取源路径最后一段，tag 不变
 #               2) 源镜像|目标路径(:tag)          -> 自定义目标路径（不含 registry/namespace）
 #
+# 每次运行结束自动把转推记录（镜像、过程、结果）提交到仓库 records/ 目录。
+#
 # Secrets：aliyun -> DOCKER_REGISTRY / DOCKER_HUB_USERNAME / DOCKER_HUB_PWD
 #          gitee  -> DOCKER_REGISTRY_OSC / DOCKER_HUB_USERNAME_OSC / DOCKER_HUB_PWD_OSC
 name: Skopeo copy images (Multi architecture)
@@ -34,6 +36,9 @@ on:
 env:
   TZ: Asia/Shanghai
 
+permissions:
+  contents: write
+
 jobs:
   prepare:
     runs-on: ubuntu-latest
@@ -55,6 +60,7 @@ jobs:
           esac
           echo "target: $REGISTRY / namespace: $NAMESPACE"
           items='[]'
+          idx=0
           while IFS= read -r line; do
             line="${line%%#*}"
             line="$(echo "$line" | xargs)"
@@ -67,7 +73,9 @@ jobs:
             fi
             full="$REGISTRY/$NAMESPACE/$dst"
             echo "  $src  ->  $full"
-            items=$(jq -c --arg src "$src" --arg dst "$full" '. + [{src:$src,dst:$dst}]' <<< "$items")
+            items=$(jq -c --arg src "$src" --arg dst "$full" --argjson idx "$idx" \
+                      '. + [{idx:$idx,src:$src,dst:$dst}]' <<< "$items")
+            idx=$((idx+1))
           done <<< "$IMAGES"
           [ "$(jq 'length' <<< "$items")" -gt 0 ] || { echo "no valid images"; exit 1; }
           echo "matrix=$items" >> "$GITHUB_OUTPUT"
@@ -89,12 +97,116 @@ jobs:
           password: ${{ inputs.target == 'aliyun' && secrets.DOCKER_HUB_PWD || secrets.DOCKER_HUB_PWD_OSC }}
 
       - name: Skopeo copy (all architectures)
+        id: copy
+        continue-on-error: true
         run: |
+          start=$(date +%s)
           skopeo copy --all --retry-times 3 \
             docker://${{ matrix.item.src }} \
             docker://${{ matrix.item.dst }}
+          echo "duration=$(($(date +%s)-start))" >> "$GITHUB_OUTPUT"
 
       - name: Inspect result
+        id: inspect
+        if: steps.copy.outcome == 'success'
+        continue-on-error: true
         run: |
-          skopeo inspect --raw docker://${{ matrix.item.dst }} | \
-            jq -r 'if .manifests then "architectures: " + ([.manifests[].platform.architecture] | unique | join(",")) else "single-arch" end'
+          archs=$(skopeo inspect --raw docker://${{ matrix.item.dst }} | \
+            jq -r 'if .manifests then ([.manifests[].platform.architecture] | unique | join(",")) else "single-arch" end')
+          echo "architectures: $archs"
+          echo "archs=$archs" >> "$GITHUB_OUTPUT"
+
+      - name: Write result
+        if: always()
+        env:
+          SRC: ${{ matrix.item.src }}
+          DST: ${{ matrix.item.dst }}
+          IDX: ${{ matrix.item.idx }}
+          COPY_OUTCOME: ${{ steps.copy.outcome }}
+          ARCHS: ${{ steps.inspect.outputs.archs }}
+          DURATION: ${{ steps.copy.outputs.duration }}
+        run: |
+          status=success
+          [ "$COPY_OUTCOME" = success ] || status=failed
+          jq -n --arg src "$SRC" --arg dst "$DST" --arg status "$status" \
+                --arg archs "${ARCHS:-}" --arg duration "${DURATION:-0}" \
+                '{src:$src,dst:$dst,status:$status,archs:$archs,duration:($duration|tonumber)}' \
+             > "result-${IDX}.json"
+          cat "result-${IDX}.json"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.item.idx }}
+          path: result-${{ matrix.item.idx }}.json
+          retention-days: 7
+
+      - name: Mark job status
+        if: steps.copy.outcome != 'success'
+        run: exit 1
+
+  record:
+    name: record results to repo
+    needs: [prepare, copy]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Download all results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+
+      - name: Build record file
+        env:
+          TARGET: ${{ inputs.target }}
+          NAMESPACE: ${{ inputs.namespace }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ts=$(date '+%Y%m%d-%H%M%S')
+          file="records/${ts}-run${{ github.run_number }}.md"
+          mkdir -p records
+          total=0; ok=0
+          {
+            echo "# 镜像转推记录 run#${{ github.run_number }} ($(date '+%Y-%m-%d %H:%M:%S %Z'))"
+            echo
+            echo "- 目标: \`$TARGET\` / namespace: \`$NAMESPACE\`"
+            echo "- 触发: ${{ github.triggering_actor }} (workflow_dispatch)"
+            echo "- 运行: $RUN_URL"
+            echo
+            echo '| 源镜像 | 目标镜像 | 状态 | 架构 | 耗时(s) |'
+            echo '|---|---|---|---|---|'
+          } > "$file"
+          for f in results/result-*.json; do
+            [ -e "$f" ] || continue
+            src=$(jq -r .src "$f"); dst=$(jq -r .dst "$f")
+            status=$(jq -r .status "$f"); archs=$(jq -r .archs "$f")
+            dur=$(jq -r .duration "$f")
+            if [ "$status" = success ]; then icon=✅; ok=$((ok+1)); else icon=❌; fi
+            echo "| \`$src\` | \`$dst\` | $icon $status | $archs | $dur |" >> "$file"
+            total=$((total+1))
+          done
+          { echo; echo "**结果: $ok/$total 成功**"; } >> "$file"
+          # 更新索引（新记录插在表头之后）
+          idxline="- [$(date '+%Y-%m-%d %H:%M') run#${{ github.run_number }}](${file}) — \`$TARGET/$NAMESPACE\` — $ok/$total 成功"
+          if [ -f records/index.md ]; then
+            { head -n 2 records/index.md; echo "$idxline"; tail -n +3 records/index.md; } > records/index.new
+            mv records/index.new records/index.md
+          else
+            { echo "# 转推记录索引"; echo; echo "$idxline"; } > records/index.md
+          fi
+          echo "===== 记录内容 ====="
+          cat "$file"
+
+      - name: Commit and push record
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add records/
+          git commit -m "docs: 转推记录 run#${{ github.run_number }} [skip ci]" || echo "nothing to commit"
+          git push

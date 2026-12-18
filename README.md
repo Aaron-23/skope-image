@@ -28,6 +28,7 @@ quay.io/victoriametrics/operator:v0.76.0|victoriametrics/operator:v0.76.0
 - `skopeo copy --all` 直拷，保留源镜像**全部架构与 digest**（不是 FROM 重建）
 - 每个镜像一个并行 matrix job，单个失败不影响其他（`fail-fast: false`）
 - 行尾 `#` 注释与空行自动忽略
+- 每次运行自动生成记录文件提交到 `records/` 目录（镜像、过程、结果、耗时），并维护 `records/index.md` 索引
 - 认证 Secrets：
   - aliyun → `DOCKER_REGISTRY` / `DOCKER_HUB_USERNAME` / `DOCKER_HUB_PWD`
   - gitee → `DOCKER_REGISTRY_OSC` / `DOCKER_HUB_USERNAME_OSC` / `DOCKER_HUB_PWD_OSC`
