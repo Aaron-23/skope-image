@@ -1,0 +1,100 @@
+# 多镜像批量转推：skopeo copy --all（保留所有架构与 digest，非重建）
+#
+# 使用：Actions -> "Skopeo copy images (Multi architecture)" -> Run workflow
+#   target    : aliyun (registry.cn-beijing.aliyuncs.com) / gitee (docker-hub.gitee.work)
+#   namespace : 目标命名空间，如 gitosc / gitee-test
+#   images    : 每行一个，支持两种格式
+#               1) 源镜像                        -> 目标仓库名取源路径最后一段，tag 不变
+#               2) 源镜像|目标路径(:tag)          -> 自定义目标路径（不含 registry/namespace）
+#
+# Secrets：aliyun -> DOCKER_REGISTRY / DOCKER_HUB_USERNAME / DOCKER_HUB_PWD
+#          gitee  -> DOCKER_REGISTRY_OSC / DOCKER_HUB_USERNAME_OSC / DOCKER_HUB_PWD_OSC
+name: Skopeo copy images (Multi architecture)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '目标仓库: aliyun / gitee'
+        type: choice
+        options:
+          - aliyun
+          - gitee
+        default: aliyun
+      namespace:
+        description: '目标命名空间（如 gitosc / gitee-test）'
+        required: true
+        default: 'gitosc'
+      images:
+        description: '镜像列表，每行一个：源镜像 或 源镜像|目标路径'
+        required: true
+        default: |
+          grafana/grafana:13.4.0
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.parse.outputs.matrix }}
+    steps:
+      - name: Parse image list
+        id: parse
+        env:
+          IMAGES: ${{ inputs.images }}
+          NAMESPACE: ${{ inputs.namespace }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            aliyun) REGISTRY=registry.cn-beijing.aliyuncs.com ;;
+            gitee)  REGISTRY=docker-hub.gitee.work ;;
+            *) echo "unknown target: $TARGET"; exit 1 ;;
+          esac
+          echo "target: $REGISTRY / namespace: $NAMESPACE"
+          items='[]'
+          while IFS= read -r line; do
+            line="${line%%#*}"
+            line="$(echo "$line" | xargs)"
+            [ -z "$line" ] && continue
+            src="${line%%|*}"
+            dst="${line#*|}"; [ "$dst" = "$src" ] && dst=""
+            if [ -z "$dst" ]; then
+              repo="${src%:*}"
+              dst="${repo##*/}:${src##*:}"
+            fi
+            full="$REGISTRY/$NAMESPACE/$dst"
+            echo "  $src  ->  $full"
+            items=$(jq -c --arg src "$src" --arg dst "$full" '. + [{src:$src,dst:$dst}]' <<< "$items")
+          done <<< "$IMAGES"
+          [ "$(jq 'length' <<< "$items")" -gt 0 ] || { echo "no valid images"; exit 1; }
+          echo "matrix=$items" >> "$GITHUB_OUTPUT"
+
+  copy:
+    name: copy ${{ matrix.item.dst }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        item: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Login target registry
+        uses: docker/login-action@v1
+        with:
+          registry: ${{ inputs.target == 'aliyun' && secrets.DOCKER_REGISTRY || secrets.DOCKER_REGISTRY_OSC }}
+          username: ${{ inputs.target == 'aliyun' && secrets.DOCKER_HUB_USERNAME || secrets.DOCKER_HUB_USERNAME_OSC }}
+          password: ${{ inputs.target == 'aliyun' && secrets.DOCKER_HUB_PWD || secrets.DOCKER_HUB_PWD_OSC }}
+
+      - name: Skopeo copy (all architectures)
+        run: |
+          skopeo copy --all --retry-times 3 \
+            docker://${{ matrix.item.src }} \
+            docker://${{ matrix.item.dst }}
+
+      - name: Inspect result
+        run: |
+          skopeo inspect --raw docker://${{ matrix.item.dst }} | \
+            jq -r 'if .manifests then "architectures: " + ([.manifests[].platform.architecture] | unique | join(",")) else "single-arch" end'
