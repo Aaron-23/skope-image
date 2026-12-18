@@ -101,9 +101,18 @@ jobs:
         continue-on-error: true
         run: |
           start=$(date +%s)
-          skopeo copy --all --retry-times 3 \
-            docker://${{ matrix.item.src }} \
-            docker://${{ matrix.item.dst }}
+          if ! skopeo copy --all --retry-times 3 \
+                 docker://${{ matrix.item.src }} \
+                 docker://${{ matrix.item.dst }} 2>&1 | tee /tmp/skopeo.log; then
+            if grep -q 'unknown manifest class' /tmp/skopeo.log; then
+              echo "::warning::目标仓库不接受 OCI attestation 清单，改用 --format v2s2 重试（丢弃 attestations，镜像内容不变）"
+              skopeo copy --all --format v2s2 --retry-times 3 \
+                docker://${{ matrix.item.src }} \
+                docker://${{ matrix.item.dst }}
+            else
+              exit 1
+            fi
+          fi
           echo "duration=$(($(date +%s)-start))" >> "$GITHUB_OUTPUT"
 
       - name: Inspect result
