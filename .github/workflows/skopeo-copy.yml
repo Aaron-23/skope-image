@@ -148,13 +148,23 @@ jobs:
           DST: ${{ matrix.item.dst }}
         run: |
           # 比对源/目标 manifest 原始字节 digest，一致则跳过整个拷贝
-          src_sum=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw "docker://$SRC" 2>/dev/null | sha256sum | cut -d' ' -f1 || true)
+          # 必须先判退出码再取摘要：inspect 失败时 stdout 为空，对空串 sha256 得到
+          # 固定值 e3b0c44...，直接比对会把"两端都不可读"误判为一致而假跳过
+          if src_raw=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw "docker://$SRC" 2>/dev/null); then
+            src_sum=$(printf '%s' "$src_raw" | sha256sum | cut -d' ' -f1)
+          else
+            src_sum=""
+          fi
           if [ -z "$src_sum" ]; then
             echo "::warning::无法读取源镜像 $SRC，按未同步处理（拷贝阶段会再次报错）"
             echo "synced=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          dst_sum=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$DST" 2>/dev/null | sha256sum | cut -d' ' -f1 || true)
+          if dst_raw=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$DST" 2>/dev/null); then
+            dst_sum=$(printf '%s' "$dst_raw" | sha256sum | cut -d' ' -f1)
+          else
+            dst_sum=""
+          fi
           if [ -n "$dst_sum" ] && [ "$src_sum" = "$dst_sum" ]; then
             echo "源/目标 manifest 一致（sha256:$src_sum），跳过转推"
             echo "synced=true" >> "$GITHUB_OUTPUT"
@@ -171,6 +181,9 @@ jobs:
           SRC: ${{ matrix.item.src }}
           DST: ${{ matrix.item.dst }}
         run: |
+          # 默认 shell 是 bash -e（无 pipefail），docker|tee 管道返回 tee 的退出码，
+          # 会让"拷贝失败"被误判为成功、v2s2 兜底永不执行——这里必须显式开 pipefail
+          set -o pipefail
           start=$(date +%s)
           if ! docker run --rm "$SKOPEO_IMAGE" copy --all --retry-times 3 \
                  --image-parallel-copies "$PARALLEL_COPIES" \
