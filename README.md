@@ -61,7 +61,7 @@ quay.io/foo/bar@sha256:abc...|bar:v1.0.0
 ## 已知限制
 
 - 单次 `images` 行数勿超 256（GitHub matrix 单 workflow 上限）
-- 目标仓库拒收 OCI attestation 时自动以 `--format v2s2` 兜底重推：manifest 字节与源不同，digest 比对会判为未同步而重拷（结果正确，仅多拷一次）
+- 目标仓库拒收 OCI attestation 时自动改用**逐平台 digest 重组** manifest list 重推（丢弃 attestations，平台与内容不变）：目标 manifest list 与源字节不同，digest 比对会判为未同步而重拷（结果正确，仅多拷一次）
 
 完整示例（监控组件一批转推）：
 
@@ -99,7 +99,7 @@ export GITEE_NS='gitee-temporary/monitor'                 # 目标命名空间�
 ./scripts/sync-aliyun-to-gitee.sh -f images.txt -F         # 强制重推（忽略 digest 跳过）
 ```
 
-- 与 Actions 流水线同等语义：`skopeo copy --all` 直拷（保留全架构与 digest）+ digest 比对去重 + `--format v2s2` 兜底
+- 与 Actions 流水线同等语义：`skopeo copy --all` 直拷（保留全架构与 digest）+ digest 比对去重 + 拒收 attestation 时逐平台 digest 重组兜底
 - 清单格式与 `images` 输入一致（`repo:tag` 或 `repo:tag|目标路径`，`#` 注释/空行自动忽略）
 - 依赖 docker（skopeo 在固定版本容器内执行）；失败清单写入 `sync-failed-<时间戳>.txt`，可直接改作下次输入
 - 凭证以 `user:pwd` 经命令行传入，本机 `ps` 可见——仅限受信任机器使用

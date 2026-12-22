@@ -5,10 +5,10 @@
 # 与 GitHub Actions 流水线（skopeo-copy.yml）同等语义：
 #   skopeo copy --all 直拷（保留全架构与 digest）
 #   + 源/目标 manifest digest 比对去重（-F 强制重推）
-#   + 目标拒收 OCI attestation 时自动 --format v2s2 兜底重试
+#   + 目标拒收 OCI attestation 时自动改用逐平台 digest 重组（丢弃 attestations）
 # 适用场景：gitee 的 Actions secrets 不可用 / 一次性大批量 / 需要本机直接操作
 #
-# 依赖：docker（skopeo 在固定版本容器内执行，无需本地安装 skopeo）
+# 依赖：docker（skopeo 在固定版本容器内执行，无需本地安装 skopeo）、jq、buildx
 #
 # 用法：
 #   export ALIYUN_CREDS='<阿里云用户名>:<密码>'
@@ -77,6 +77,7 @@ done
 [ -n "${GITEE_CREDS:-}" ]  || { echo "缺少环境变量 GITEE_CREDS（user:pwd）" >&2; exit 2; }
 [ -n "${GITEE_NS:-}" ]     || { echo "缺少环境变量 GITEE_NS（目标命名空间，如 gitee-temporary/monitor）" >&2; exit 2; }
 command -v docker >/dev/null 2>&1 || { echo "需要 docker，请先安装并启动 Docker Desktop" >&2; exit 2; }
+command -v jq >/dev/null 2>&1 || { echo "需要 jq（brew install jq），attestation 兜底场景用它解析 index" >&2; exit 2; }
 if [ -n "$LIST_FILE" ] && [ ! -f "$LIST_FILE" ]; then
   echo "清单文件不存在: $LIST_FILE" >&2; exit 2
 fi
@@ -171,7 +172,7 @@ for p in "${PAIRS[@]}"; do
     fi
   fi
 
-  # 2) skopeo copy --all；目标拒收 OCI attestation 时 v2s2 兜底
+  # 2) skopeo copy --all；目标拒收 OCI attestation 时逐平台 digest 重组兜底
   start=$SECONDS
   log="$(mktemp -t skopeo-sync)"
   if docker run --rm "$SKOPEO_IMAGE" copy --all --retry-times 3 \
@@ -182,17 +183,29 @@ for p in "${PAIRS[@]}"; do
     echo "  ✅ 完成（${dur}s）"
     ok=$((ok+1))
   elif grep -q 'unknown manifest class' "$log"; then
-    echo "  ⚠️ 目标拒收 OCI attestation，改用 --format v2s2 兜底重试（内容不变，digest 会变）"
-    if docker run --rm "$SKOPEO_IMAGE" copy --all --format v2s2 --retry-times 3 \
-         --src-creds "$ALIYUN_CREDS" --dest-creds "$GITEE_CREDS" \
-         --image-parallel-copies "$PARALLEL_COPIES" \
-         "docker://$src" "docker://$dst" 2>&1 | tee "$log"; then
-      dur=$((SECONDS-start))
-      echo "  ✅ 完成（v2s2 兜底，${dur}s）"
-      ok=$((ok+1))
-    else
-      echo "  ❌ v2s2 兜底也失败（详见上方日志）"
+    echo "  ⚠️ 目标拒收 OCI attestation，改用逐平台 digest 重组（丢弃 attestations，平台与内容不变）"
+    # --format v2s2 不能用于兜底：skopeo 转换 attestation 会报 unsupported operation，必须按 digest 排除
+    digests=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$ALIYUN_CREDS" "docker://$src" | \
+      jq -r '[.manifests[] | select(.platform != null and .platform.architecture != "unknown") | .digest] | join(" ")')
+    if [ -z "$digests" ]; then
+      echo "  ❌ 源镜像 index 中无可用平台 manifest"
       fail=$((fail+1)); rerun="${rerun}${orig}"$'\n'
+    else
+      case "$src" in
+        *@*) src_repo="${src%%@*}" ;;
+        *)   src_repo="${src%:*}" ;;
+      esac
+      docker login "$GITEE_REGISTRY" --username "${GITEE_CREDS%%:*}" --password "${GITEE_CREDS#*:}" >/dev/null
+      # shellcheck disable=SC2086
+      if docker buildx imagetools create --tag "$dst" \
+           $(for d in $digests; do printf ' %s@%s' "$src_repo" "$d"; done); then
+        dur=$((SECONDS-start))
+        echo "  ✅ 完成（逐平台重组，${dur}s）"
+        ok=$((ok+1))
+      else
+        echo "  ❌ 逐平台重组也失败（详见上方日志）"
+        fail=$((fail+1)); rerun="${rerun}${orig}"$'\n'
+      fi
     fi
   else
     echo "  ❌ 失败（详见上方日志）"

@@ -9,7 +9,7 @@
 
 - `skopeo-copy.yml` — **主流水线**（Skopeo copy images）：`skopeo copy --all` 批量直拷，保留全架构与 digest
 - `docker-image.yml` / `build-images.yml` — 历史单镜像 FROM 重建（阿里云 / docker-hub.gitee.work），仅在需要重建镜像时使用（运行时生成 Dockerfile，仓库不追踪）
-- `scripts/sync-aliyun-to-gitee.sh` — 本地批量同步脚本（阿里云 → docker-hub.gitee.work），workflow 之外的补充通道；与 skopeo-copy.yml 同等语义（digest 去重 / v2s2 兜底 / 失败清单）
+- `scripts/sync-aliyun-to-gitee.sh` — 本地批量同步脚本（阿里云 → docker-hub.gitee.work），workflow 之外的补充通道；与 skopeo-copy.yml 同等语义（digest 去重 / attestation 逐平台重组兜底 / 失败清单）
 
 ## 主流水线架构（skopeo-copy.yml）
 
@@ -30,7 +30,7 @@ record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/i
 
 - skopeo 在**固定版本容器**（env `SKOPEO_IMAGE`，当前 `quay.io/skopeo/stable:v1.25.1`）中执行，认证用 `--dest-creds "$DEST_CREDS"`（secrets 拼成 `user:pwd`，GitHub 会逐个掩码）
 - 已同步镜像（源/目标 manifest 字节 digest 一致）记 `⏭️ skipped` 跳过；`force=true` 输入可强制重推
-- 目标仓库拒收 OCI attestation 时（日志含 `unknown manifest class`）自动 `--format v2s2` 降级重试
+- 目标仓库拒收 OCI attestation 时（日志含 `unknown manifest class`）自动改用**逐平台 digest 重组** manifest list 重试：从源 index 筛出真实平台 manifest，用 `docker buildx imagetools create` 按 digest 引用推送（attestation 的平台是 `unknown/unknown`，按 digest 引用天然排除）
 - 失败镜像输出**可直接粘贴回 images 输入的重跑列表**（step summary + `rerun-images` artifact + 记录文件）
 - record job 用 `concurrency` 组串行化，push 前 `pull --rebase -X theirs` 最多重试 3 次
 - record job 带 `if: always()`：即使 copy 全部失败也会汇总落记录；超时 prepare 5min / copy 60min / record 10min
@@ -66,7 +66,7 @@ record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/i
 
 ## 已知限制 / 坑
 
-- 目标仓库拒收 OCI attestation（skopeo 日志含 `unknown manifest class`）时自动 `--format v2s2` 兜底重推；推过的镜像 manifest 字节与源不同，digest 比对会判为未同步而重拷（结果正确，只是多拷一次）
+- 目标仓库拒收 OCI attestation（skopeo 日志含 `unknown manifest class`）时自动按平台 digest 重组兜底；推过的 manifest list 与源字节不同，digest 比对会判为未同步而重拷（结果正确，只是多拷一次）。`--format v2s2` 不能当兜底用——skopeo 转换 attestation 会报 `unsupported image-specific operation on artifact`
 - `docker-hub.gitee.work`（gitee 目标）曾因 secrets 问题整批 0 秒失败（见 `records/20261222-103629-run5.md`）；现在的 Validate 步骤会直接报出原因
 - GitHub matrix 上限 256 个 job；`images` 行数勿超此数
 
