@@ -1,5 +1,6 @@
 # 转推记录索引
 
+- [2026-12-22 11:31 run#8](records/20261222-113146-run8.md) — `aliyun/gitosc` — ✅0 ⏭️0 ❌2
 - [2026-12-22 11:25 run#7](records/20261222-112513-run7.md) — `aliyun/gitosc` — ✅2 ⏭️0 ❌0
 - [2026-12-22 11:04 run#6](records/20261222-110433-run6.md) — `aliyun/gitosc` — ✅2 ⏭️0 ❌0
 - [2026-12-22 10:36 run#5](records/20261222-103629-run5.md) — `gitee/gitee-temporary/monitor` — 0/6 成功
