@@ -42,7 +42,7 @@ quay.io/foo/bar@sha256:abc...|bar:v1.0.0
 
 - `skopeo copy --all` 直拷，保留源镜像**全部架构与 digest**（不是 FROM 重建）
 - skopeo 固定为 `quay.io/skopeo/stable:v1.25.1` 容器执行（版本可控），blob 并行拷贝
-- 拷贝前比对源/目标 manifest digest，**已同步的镜像自动跳过**（记录为 ⏭️ skipped）；`force` 可强制重推
+- 拷贝前比对源/目标平台 manifest digest 集合，**已同步的镜像自动跳过**（记录为 ⏭️ skipped，attestation 重组兜底推送的镜像也能正确识别）；`force` 可强制重推
 - 拷贝前显式校验目标 secrets 并登录，认证失败立即报出原因（不再 0 秒静默失败）
 - 每个镜像一个并行 matrix job，单个失败不影响其他（`fail-fast: false`）
 - 失败镜像自动生成**可直接粘贴回 `images` 输入的重跑列表**（step summary + artifact + 记录文件）

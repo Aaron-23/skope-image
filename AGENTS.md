@@ -29,7 +29,7 @@ record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/i
 关键设计：
 
 - skopeo 在**固定版本容器**（env `SKOPEO_IMAGE`，当前 `quay.io/skopeo/stable:v1.25.1`）中执行，认证用 `--dest-creds "$DEST_CREDS"`（secrets 拼成 `user:pwd`，GitHub 会逐个掩码）
-- 已同步镜像（源/目标 manifest 字节 digest 一致）记 `⏭️ skipped` 跳过；`force=true` 输入可强制重推
+- 已同步镜像记 `⏭️ skipped` 跳过：多架构按**平台 manifest digest 集合**比对（兼容 attestation 重组兜底）、单架构按整体 manifest 字节比对，且集合匹配后逐个校验子 manifest 可达（防 list 悬空误判）；`force=true` 输入可强制重推
 - 目标仓库拒收 OCI attestation 时（日志含 `unknown manifest class`）自动改用**逐平台 digest 直拷 + 本地组 manifest list** 重试：按平台筛出真实 manifest 逐个 skopeo 直拷到目标临时 tag（`*.synctmp-<arch>`，**必须保留**——子 manifest 靠 tag 保活），再 `docker manifest create/push` 组 list（attestation 的平台是 `unknown/unknown`，按平台筛选天然排除）
 - 失败镜像输出**可直接粘贴回 images 输入的重跑列表**（step summary + `rerun-images` artifact + 记录文件）
 - record job 用 `concurrency` 组串行化，push 前 `pull --rebase -X theirs` 最多重试 3 次
@@ -66,7 +66,7 @@ record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/i
 
 ## 已知限制 / 坑
 
-- 目标仓库拒收 OCI attestation（skopeo 日志含 `unknown manifest class`）时自动按平台 digest 重组兜底；推过的 manifest list 与源字节不同，digest 比对会判为未同步而重拷（结果正确，只是多拷一次）。兜底不能走 `--format v2s2`（skopeo 转换 attestation 报 `unsupported image-specific operation on artifact`），也不能让 buildx imagetools 按源 digest 直引（会连带复制 `subject` 关联的 attestation，阿里云拒收）——必须逐平台拷到临时 tag 后用 `docker manifest` 组 list
+- 目标仓库拒收 OCI attestation（skopeo 日志含 `unknown manifest class`）时自动按平台 digest 重组兜底；推过的 manifest list 顶层字节与源不同，但平台 digest 集合一致，**重跑会被正确跳过**（不会反复重拷）。兜底不能走 `--format v2s2`（skopeo 转换 attestation 报 `unsupported image-specific operation on artifact`），也不能让 buildx imagetools 按源 digest 直引（会连带复制 `subject` 关联的 attestation，阿里云拒收）——必须逐平台拷到临时 tag 后用 `docker manifest` 组 list
 - `docker-hub.gitee.work`（gitee 目标）曾因 secrets 问题整批 0 秒失败（见 `records/20261222-103629-run5.md`）；现在的 Validate 步骤会直接报出原因
 - `skopeo delete` 删 tag 删的是 **manifest 本体**而非仅解绑 tag：兜底路径留下的 `*.synctmp-<arch>` 临时 tag 若被删除，子 manifest 会一并消失，manifest list 的 digest 引用悬空，`docker pull` 报 `manifest unknown`。这些临时 tag 是保活子 manifest 的引用，**不能清理**（真要清理得用云厂商自己的 untag API，如阿里云 CR 的 DeleteTag）
 - GitHub matrix 上限 256 个 job；`images` 行数勿超此数

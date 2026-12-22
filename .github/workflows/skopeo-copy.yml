@@ -149,31 +149,43 @@ jobs:
           SRC: ${{ matrix.item.src }}
           DST: ${{ matrix.item.dst }}
         run: |
-          # 比对源/目标 manifest 原始字节 digest，一致则跳过整个拷贝
-          # 必须先判退出码再取摘要：inspect 失败时 stdout 为空，对空串 sha256 得到
-          # 固定值 e3b0c44...，直接比对会把"两端都不可读"误判为一致而假跳过
-          if src_raw=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw "docker://$SRC" 2>/dev/null); then
-            src_sum=$(printf '%s' "$src_raw" | sha256sum | cut -d' ' -f1)
-          else
-            src_sum=""
-          fi
-          if [ -z "$src_sum" ]; then
+          # 同步判定：多架构镜像比对"平台 manifest digest 集合"（而非顶层 list 字节）——
+          # attestation 重组兜底推送的 list 字节与源不同，但平台 digest 集合一致，
+          # 这样重跑能正确跳过；单架构/无平台信息回退为整体 manifest 字节比对。
+          # 每个 inspect 必须先判退出码再看输出：失败时 stdout 为空，对空串 sha256
+          # 会得到固定值 e3b0c44...，直接比对会把"两端都不可读"误判为一致而假跳过。
+          if ! src_raw=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw "docker://$SRC" 2>/dev/null); then
             echo "::warning::无法读取源镜像 $SRC，按未同步处理（拷贝阶段会再次报错）"
             echo "synced=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if dst_raw=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$DST" 2>/dev/null); then
-            dst_sum=$(printf '%s' "$dst_raw" | sha256sum | cut -d' ' -f1)
-          else
-            dst_sum=""
-          fi
-          if [ -n "$dst_sum" ] && [ "$src_sum" = "$dst_sum" ]; then
-            echo "源/目标 manifest 一致（sha256:$src_sum），跳过转推"
-            echo "synced=true" >> "$GITHUB_OUTPUT"
-          else
+          src_sum=$(printf '%s' "$src_raw" | sha256sum | cut -d' ' -f1)
+          src_set=$(printf '%s' "$src_raw" | jq -r '[.manifests[]? | select(.platform != null and .platform.architecture != "unknown") | .digest] | sort | join(" ")')
+          [ -n "$src_set" ] || src_set="sha256:$src_sum"
+          if ! dst_raw=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$DST" 2>/dev/null); then
+            echo "目标镜像不存在或不可读，需要转推"
             echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-        # 注意：经逐平台重组兜底推送的镜像 manifest list 字节与源不同，digest 比对会判为未同步而重拷（结果仍正确）
+          dst_set=$(printf '%s' "$dst_raw" | jq -r '[.manifests[]? | select(.platform != null and .platform.architecture != "unknown") | .digest] | sort | join(" ")')
+          [ -n "$dst_set" ] || dst_set="sha256:$(printf '%s' "$dst_raw" | sha256sum | cut -d' ' -f1)"
+          if [ "$src_set" != "$dst_set" ]; then
+            echo "源/目标平台 manifest 集合不一致，需要转推"
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 集合一致后逐个校验子 manifest 可达，防止 list 悬空（子 manifest 被删）被误判为已同步
+          if printf '%s' "$dst_raw" | jq -e '.manifests' >/dev/null 2>&1; then
+            for d in $(printf '%s' "$dst_raw" | jq -r '.manifests[] | select(.platform != null and .platform.architecture != "unknown") | .digest'); do
+              if ! docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$DST@$d" >/dev/null 2>&1; then
+                echo "::warning::目标 manifest list 的子 manifest 缺失（$d），按未同步处理"
+                echo "synced=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          fi
+          echo "源/目标平台 manifest 集合一致（$src_sum），跳过转推"
+          echo "synced=true" >> "$GITHUB_OUTPUT"
 
       - name: Skopeo copy (all architectures)
         id: copy
