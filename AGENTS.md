@@ -1,0 +1,75 @@
+# AGENTS.md
+
+> 面向 AI 编码助手 / 自动化 agent 的项目说明。改动本仓库前请先读完本文件。
+
+## 项目是什么
+
+`skope-image` 是一个**纯 GitHub Actions 的镜像转推 / 多架构构建仓库**，无应用代码、无构建产物。
+核心资产是 `.github/workflows/` 下的三个 workflow 和 `records/` 下的转推记录。
+
+- `skopeo-copy.yml` — **主流水线**（Skopeo copy images）：`skopeo copy --all` 批量直拷，保留全架构与 digest
+- `docker-image.yml` / `build-images.yml` — 历史单镜像 FROM 重建（阿里云 / docker-hub.gitee.work），仅在需要重建镜像时使用
+- `Dockerfile` — 仅被上述两个历史 workflow 覆写使用（`echo "FROM ..." > Dockerfile`）
+
+## 主流水线架构（skopeo-copy.yml）
+
+```
+prepare ── 解析 inputs.images（每行 `源` 或 `源|目标路径`）→ JSON matrix（含 idx/src/dst/orig）
+  │
+  ▼
+copy ── matrix 并行，每镜像一个 runner（fail-fast: false）：
+  │   Validate credentials → Check synced(digest 比对) → skopeo copy(--all) → Inspect →
+  │   Write result-<idx>.json → upload artifact
+  ▼
+record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/index.md → git push
+```
+
+关键设计：
+
+- skopeo 在**固定版本容器**（env `SKOPEO_IMAGE`，当前 `quay.io/skopeo/stable:v1.25.1`）中执行，认证用 `--dest-creds "$DEST_CREDS"`（secrets 拼成 `user:pwd`，GitHub 会逐个掩码）
+- 已同步镜像（源/目标 manifest 字节 digest 一致）记 `⏭️ skipped` 跳过；`force=true` 输入可强制重推
+- 目标仓库拒收 OCI attestation 时（日志含 `unknown manifest class`）自动 `--format v2s2` 降级重试
+- 失败镜像输出**可直接粘贴回 images 输入的重跑列表**（step summary + `rerun-images` artifact + 记录文件）
+- record job 用 `concurrency` 组串行化，push 前 `pull --rebase -X theirs` 最多重试 3 次
+
+## 改动时的硬性规则
+
+1. **bash 变量后接全角/多字节字符必须写 `${var}` 花括号形式**
+   如 `"**结果: ${ok}/${total} 成功（跳过 ${skip}）**"`。写 `$skip，` 会在 bash 3.2（macOS 默认）触发多字节解析 bug（`skip: unbound variable`）。CI 上是 bash 5.x 不会炸，但本地验证会误导。
+2. **改完 workflow 必须做三项验证**（都在本地可跑）：
+   - `python3 -c "import yaml; yaml.safe_load(open(f))"` 解析每个 yml
+   - 用 PyYAML 取出每个 `run:` 块逐个 `bash -n`
+   - 解析/汇总类逻辑用样例数据实跑一遍（prepare 的矩阵、record 的汇总都曾被这样验证）
+3. **result JSON 结构是 prepare/copy/record 之间的契约**，字段：`idx/src/dst/orig/status/archs/duration`。
+   `status ∈ {success, skipped, failed}`。改字段必须三处同步改。
+4. **record 的 commit message 必须带 `[skip ci]`**，否则记录提交会触发新一轮 workflow。
+5. **不要往 `records/` 手工加文件**，它由 record job 生成并维护索引。
+6. Secrets 分两套，新增目标仓库时在 workflow 头部注释、README、`case "$TARGET"`、copy job env 四处同步：
+   - aliyun → `DOCKER_REGISTRY` / `DOCKER_HUB_USERNAME` / `DOCKER_HUB_PWD`
+   - gitee → `DOCKER_REGISTRY_OSC` / `DOCKER_HUB_USERNAME_OSC` / `DOCKER_HUB_PWD_OSC`
+
+## inputs.images 格式
+
+```
+源镜像                       -> 目标名取源路径最后一段，tag 不变
+源镜像|目标路径(:tag)         -> 自定义目标路径（不含 registry/namespace）
+源镜像@sha256:...|目标:tag    -> digest 引用必须显式写目标路径（解析阶段强制校验）
+```
+
+行尾 `#` 注释与空行忽略；含空白/`$`/反引号/`://` 的行在 prepare 阶段直接报错。
+
+## 已知限制 / 坑
+
+- 经 `--format v2s2` 兜底推过的镜像 manifest 字节与源不同，digest 比对会判为未同步而重拷（结果正确，只是多拷一次）
+- `docker-hub.gitee.work`（gitee 目标）曾因 secrets 问题整批 0 秒失败（见 `records/20261222-103629-run5.md`）；现在的 Validate 步骤会直接报出原因
+- GitHub matrix 上限 256 个 job；`images` 行数勿超此数
+
+## 提交 / 发布
+
+- master 即生产：合并即生效，无额外发布步骤
+- 分支命名 `optimize/xxx`、`fix/xxx`；commit message 用中文简述（`perf:` / `fix:` / `docs:` 前缀）
+- README 顶部的三个状态徽章对应三个 workflow 文件名，重命名 workflow 文件时同步更新 badge URL
+
+## 背景文档
+
+仓库外的需求分析见 `skope-image-转推优化分析.md`（不在本仓库内）；运行历史与失败案例直接看 `records/`。
