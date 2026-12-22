@@ -9,6 +9,7 @@
 
 - `skopeo-copy.yml` — **主流水线**（Skopeo copy images）：`skopeo copy --all` 批量直拷，保留全架构与 digest
 - `docker-image.yml` / `build-images.yml` — 历史单镜像 FROM 重建（阿里云 / docker-hub.gitee.work），仅在需要重建镜像时使用（运行时生成 Dockerfile，仓库不追踪）
+- `scripts/sync-aliyun-to-gitee.sh` — 本地批量同步脚本（阿里云 → docker-hub.gitee.work），workflow 之外的补充通道；与 skopeo-copy.yml 同等语义（digest 去重 / v2s2 兜底 / 失败清单）
 
 ## 主流水线架构（skopeo-copy.yml）
 
@@ -19,6 +20,8 @@ prepare ── 解析 inputs.images（每行 `源` 或 `源|目标路径`）→ 
 copy ── matrix 并行，每镜像一个 runner（fail-fast: false）：
   │   Validate credentials → Check synced(digest 比对) → skopeo copy(--all) → Inspect →
   │   Write result-<idx>.json → upload artifact
+  │   （copy step 用 continue-on-error:true 保证失败也照常写 result/artifact；
+  │     末尾 Mark job status 统一 exit 1 把 job 标红，失败不在 copy step 提前中断）
   ▼
 record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/index.md → git push
 ```
@@ -30,6 +33,10 @@ record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/i
 - 目标仓库拒收 OCI attestation 时（日志含 `unknown manifest class`）自动 `--format v2s2` 降级重试
 - 失败镜像输出**可直接粘贴回 images 输入的重跑列表**（step summary + `rerun-images` artifact + 记录文件）
 - record job 用 `concurrency` 组串行化，push 前 `pull --rebase -X theirs` 最多重试 3 次
+- record job 带 `if: always()`：即使 copy 全部失败也会汇总落记录；超时 prepare 5min / copy 60min / record 10min
+- artifact 保留策略：`result-*` 7 天、`rerun-images` 30 天
+- 版本与并行参数集中在 workflow 顶部 env：`SKOPEO_IMAGE`（固定 skopeo 版本，升级只改这一处）、`PARALLEL_COPIES`（单镜像内 blob 并行数）、`TZ`（记录时间为 Asia/Shanghai）
+- status 判定契约：`synced=true → skipped`；`copy outcome=success → success`；其余 `failed`。`duration` 仅 success 有意义，skipped/failed 恒为 0
 
 ## 改动时的硬性规则
 
@@ -43,7 +50,7 @@ record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/i
    `status ∈ {success, skipped, failed}`。改字段必须三处同步改。
 4. **record 的 commit message 必须带 `[skip ci]`**，否则记录提交会触发新一轮 workflow。
 5. **不要往 `records/` 手工加文件**，它由 record job 生成并维护索引。
-6. Secrets 分两套，新增目标仓库时在 workflow 头部注释、README、`case "$TARGET"`、copy job env 四处同步：
+6. Secrets 分两套，新增目标仓库时在 workflow 头部注释、prepare 的 `case "$TARGET"`、copy job 的 env（`REGISTRY`/`REG_USER`/`REG_PWD`/`DEST_CREDS`）、README Secrets 清单 四处同步：
    - aliyun → `DOCKER_REGISTRY` / `DOCKER_HUB_USERNAME` / `DOCKER_HUB_PWD`
    - gitee → `DOCKER_REGISTRY_OSC` / `DOCKER_HUB_USERNAME_OSC` / `DOCKER_HUB_PWD_OSC`
 
@@ -59,7 +66,7 @@ record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/i
 
 ## 已知限制 / 坑
 
-- 经 `--format v2s2` 兜底推过的镜像 manifest 字节与源不同，digest 比对会判为未同步而重拷（结果正确，只是多拷一次）
+- 目标仓库拒收 OCI attestation（skopeo 日志含 `unknown manifest class`）时自动 `--format v2s2` 兜底重推；推过的镜像 manifest 字节与源不同，digest 比对会判为未同步而重拷（结果正确，只是多拷一次）
 - `docker-hub.gitee.work`（gitee 目标）曾因 secrets 问题整批 0 秒失败（见 `records/20261222-103629-run5.md`）；现在的 Validate 步骤会直接报出原因
 - GitHub matrix 上限 256 个 job；`images` 行数勿超此数
 
@@ -68,6 +75,7 @@ record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/i
 - master 即生产：合并即生效，无额外发布步骤
 - 分支命名 `optimize/xxx`、`fix/xxx`；commit message 用中文简述（`perf:` / `fix:` / `docs:` 前缀）
 - README 顶部的三个状态徽章对应三个 workflow 文件名，重命名 workflow 文件时同步更新 badge URL
+- 功能分支合并后即删除（如 `optimize/skopeo-copy` 已并入 master，属陈旧分支）；不要提交 `.DS_Store` 等系统文件——仓库根目录已有一个误入的 `.DS_Store`，应 `git rm --cached` 并补 `.gitignore`
 
 ## 背景文档
 

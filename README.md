@@ -24,7 +24,7 @@ Actions → **Skopeo copy images (Multi architecture)** → Run workflow：
 | `images` | 镜像列表，每行一个 |
 | `force` | 勾选后忽略 digest 比对，强制全部重新转推 |
 
-`images` 每行两种格式：
+`images` 每行三种格式：
 
 ```
 # 1) 只写源镜像：目标仓库名取源路径最后一段，tag 不变
@@ -52,6 +52,17 @@ quay.io/foo/bar@sha256:abc...|bar:v1.0.0
   - aliyun → `DOCKER_REGISTRY` / `DOCKER_HUB_USERNAME` / `DOCKER_HUB_PWD`
   - gitee → `DOCKER_REGISTRY_OSC` / `DOCKER_HUB_USERNAME_OSC` / `DOCKER_HUB_PWD_OSC`
 
+## 查看结果与记录
+
+- 每个镜像一条结果（✅/⏭️/❌）直接渲染在本次运行的 **step summary**
+- 完整记录自动提交到 `records/<时间戳>-run<N>.md`，并更新 `records/index.md` 索引
+- 有失败镜像时，重跑列表同时出现在 step summary、记录文件和 `rerun-images` artifact（保留 30 天），可直接粘贴回 `images` 输入
+
+## 已知限制
+
+- 单次 `images` 行数勿超 256（GitHub matrix 单 workflow 上限）
+- 目标仓库拒收 OCI attestation 时自动以 `--format v2s2` 兜底重推：manifest 字节与源不同，digest 比对会判为未同步而重拷（结果正确，仅多拷一次）
+
 完整示例（监控组件一批转推）：
 
 ```
@@ -73,3 +84,22 @@ quay.io/prometheus/node-exporter:v1.13.1
 - `build-images.yml` → docker-hub.gitee.work（Build images-osc）
 
 仅当需要重建镜像（如追加层）时使用；纯转推请用上面的 skopeo 流水线。
+
+## 本地脚本：阿里云 → Gitee 同步
+
+[scripts/sync-aliyun-to-gitee.sh](scripts/sync-aliyun-to-gitee.sh) — Actions 之外的补充通道，适合 gitee secrets 不可用、一次性大批量、本机直跑的场景：
+
+```bash
+export ALIYUN_CREDS='<阿里云用户名>:<密码>'
+export GITEE_CREDS='<gitee 用户名>:<密码>'
+export GITEE_NS='gitee-temporary/monitor'                 # 目标命名空间（必填）
+
+./scripts/sync-aliyun-to-gitee.sh -f images.txt --dry-run  # 先核对 源→目标 映射
+./scripts/sync-aliyun-to-gitee.sh -f images.txt            # 正式同步
+./scripts/sync-aliyun-to-gitee.sh -f images.txt -F         # 强制重推（忽略 digest 跳过）
+```
+
+- 与 Actions 流水线同等语义：`skopeo copy --all` 直拷（保留全架构与 digest）+ digest 比对去重 + `--format v2s2` 兜底
+- 清单格式与 `images` 输入一致（`repo:tag` 或 `repo:tag|目标路径`，`#` 注释/空行自动忽略）
+- 依赖 docker（skopeo 在固定版本容器内执行）；失败清单写入 `sync-failed-<时间戳>.txt`，可直接改作下次输入
+- 凭证以 `user:pwd` 经命令行传入，本机 `ps` 可见——仅限受信任机器使用
