@@ -8,8 +8,7 @@
 核心资产是 `.github/workflows/` 下的三个 workflow 和 `records/` 下的转推记录。
 
 - `skopeo-copy.yml` — **主流水线**（Skopeo copy images）：`skopeo copy --all` 批量直拷，保留全架构与 digest
-- `docker-image.yml` / `build-images.yml` — 历史单镜像 FROM 重建（阿里云 / docker-hub.gitee.work），仅在需要重建镜像时使用
-- `Dockerfile` — 仅被上述两个历史 workflow 覆写使用（`echo "FROM ..." > Dockerfile`）
+- `docker-image.yml` / `build-images.yml` — 历史单镜像 FROM 重建（阿里云 / docker-hub.gitee.work），仅在需要重建镜像时使用（运行时生成 Dockerfile，仓库不追踪）
 
 ## 主流水线架构（skopeo-copy.yml）
 
