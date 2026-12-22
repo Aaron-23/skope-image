@@ -6,6 +6,13 @@
 [![Build images-ali(Multi architecture)](https://github.com/Aaron-23/skope-image/actions/workflows/docker-image.yml/badge.svg)](https://github.com/Aaron-23/skope-image/actions/workflows/docker-image.yml)
 [![Build images-osc(Multi architecture)](https://github.com/Aaron-23/skope-image/actions/workflows/build-images.yml/badge.svg)](https://github.com/Aaron-23/skope-image/actions/workflows/build-images.yml)
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://github.com/Aaron-23/skope-image/blob/master/LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/Aaron-23/skope-image?style=flat-square)](https://github.com/Aaron-23/skope-image/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/Aaron-23/skope-image?style=flat-square)](https://github.com/Aaron-23/skope-image/network/members)
+[![GitHub issues](https://img.shields.io/github/issues/Aaron-23/skope-image?style=flat-square)](https://github.com/Aaron-23/skope-image/issues)
+[![GitHub last commit](https://img.shields.io/github/last-commit/Aaron-23/skope-image?style=flat-square)](https://github.com/Aaron-23/skope-image/commits/master)
+[![GitHub commit activity](https://img.shields.io/github/commit-activity/m/Aaron-23/skope-image?style=flat-square)](https://github.com/Aaron-23/skope-image/commits/master)
+
 ## Skopeo copy images（推荐：多镜像批量转推）
 
 Actions → **Skopeo copy images (Multi architecture)** → Run workflow：
