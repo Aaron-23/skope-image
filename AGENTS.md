@@ -69,6 +69,7 @@ record ── 汇总 result-*.json → records/<ts>-run<N>.md + 更新 records/i
 - 目标仓库拒收 OCI attestation（skopeo 日志含 `unknown manifest class`）时自动按平台 digest 重组兜底；推过的 manifest list 顶层字节与源不同，但平台 digest 集合一致，**重跑会被正确跳过**（不会反复重拷）。兜底不能走 `--format v2s2`（skopeo 转换 attestation 报 `unsupported image-specific operation on artifact`），也不能让 buildx imagetools 按源 digest 直引（会连带复制 `subject` 关联的 attestation，阿里云拒收）——必须逐平台拷到临时 tag 后用 `docker manifest` 组 list
 - `docker-hub.gitee.work`（gitee 目标）曾因 secrets 问题整批 0 秒失败（见 `records/20261222-103629-run5.md`）；现在的 Validate 步骤会直接报出原因
 - `skopeo delete` 删 tag 删的是 **manifest 本体**而非仅解绑 tag：兜底路径留下的 `*.synctmp-<arch>` 临时 tag 若被删除，子 manifest 会一并消失，manifest list 的 digest 引用悬空，`docker pull` 报 `manifest unknown`。这些临时 tag 是保活子 manifest 的引用，**不能清理**（真要清理得用云厂商自己的 untag API，如阿里云 CR 的 DeleteTag）
+- skopeo **不支持 `repo:tag@digest` 混合引用**（`Docker references with both a tag and digest are currently not supported`）：按 digest 引用子 manifest 前必须先去掉 tag（`repo@digest` 才合法），否则 inspect 解析失败被误判为"子 manifest 缺失"导致重拷
 - GitHub matrix 上限 256 个 job；`images` 行数勿超此数
 
 ## 提交 / 发布

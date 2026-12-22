@@ -176,8 +176,10 @@ jobs:
           fi
           # 集合一致后逐个校验子 manifest 可达，防止 list 悬空（子 manifest 被删）被误判为已同步
           if printf '%s' "$dst_raw" | jq -e '.manifests' >/dev/null 2>&1; then
+            # 引用必须去掉 tag：skopeo 不支持 "repo:tag@digest" 混合引用，会解析报错
+            dst_repo="${DST%%@*}"; dst_repo="${dst_repo%:*}"
             for d in $(printf '%s' "$dst_raw" | jq -r '.manifests[] | select(.platform != null and .platform.architecture != "unknown") | .digest'); do
-              if ! docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$DST@$d" >/dev/null 2>&1; then
+              if ! docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$dst_repo@$d" >/dev/null 2>&1; then
                 echo "::warning::目标 manifest list 的子 manifest 缺失（$d），按未同步处理"
                 echo "synced=false" >> "$GITHUB_OUTPUT"
                 exit 0
