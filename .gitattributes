@@ -1,0 +1,4 @@
+# GitHub 语言统计修正：本仓库主体是 GitHub Actions YAML，
+# Dockerfile 仅为历史 workflow 的占位文件，不计入语言统计。
+Dockerfile linguist-detectable=false
+records/** linguist-documentation=true
