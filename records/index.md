@@ -1,5 +1,6 @@
 # 转推记录索引
 
+- [2026-12-22 11:45 run#12](records/20261222-114527-run12.md) — `aliyun/gitosc` — ✅2 ⏭️0 ❌0
 - [2026-12-22 11:39 run#11](records/20261222-113905-run11.md) — `aliyun/gitosc` — ✅0 ⏭️0 ❌2
 - [2026-12-22 11:35 run#9](records/20261222-113520-run9.md) — `aliyun/gitosc` — ✅0 ⏭️0 ❌1
 - [2026-12-22 11:31 run#8](records/20261222-113146-run8.md) — `aliyun/gitosc` — ✅0 ⏭️0 ❌2
