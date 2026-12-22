@@ -2,10 +2,19 @@
 #
 # 使用：Actions -> "Skopeo copy images (Multi architecture)" -> Run workflow
 #   target    : aliyun (registry.cn-beijing.aliyuncs.com) / gitee (docker-hub.gitee.work)
-#   namespace : 目标命名空间，如 gitosc / gitee-test
+#   namespace : 目标命名空间，如 gitosc / gitee-temporary/monitor
 #   images    : 每行一个，支持两种格式
 #               1) 源镜像                        -> 目标仓库名取源路径最后一段，tag 不变
 #               2) 源镜像|目标路径(:tag)          -> 自定义目标路径（不含 registry/namespace）
+#               digest 引用（name@sha256:...）必须显式写目标路径
+#   force     : true 时忽略 digest 比对，强制全部重新转推
+#
+# 优化点：
+#   - skopeo 固定为 quay.io/skopeo/stable:v1.25.1（容器内执行，版本可控），blob 并行拷贝
+#   - 拷贝前比对源/目标 manifest digest，一致则跳过（⏭️ skipped），重跑省时
+#   - 拷贝前显式校验目标仓库 secrets 并 skopeo login，认证问题立即报出原因
+#   - 失败镜像自动生成"可直接粘贴重跑"的列表（step summary + artifact + 记录文件）
+#   - record 任务串行化 + push 前 rebase 重试，并发运行不会丢失记录
 #
 # 每次运行结束自动把转推记录（镜像、过程、结果）提交到仓库 records/ 目录。
 #
@@ -24,7 +33,7 @@ on:
           - gitee
         default: aliyun
       namespace:
-        description: '目标命名空间（如 gitosc / gitee-test）'
+        description: '目标命名空间（如 gitosc / gitee-temporary/monitor）'
         required: true
         default: 'gitosc'
       images:
@@ -32,9 +41,17 @@ on:
         required: true
         default: |
           grafana/grafana:13.4.0
+      force:
+        description: '强制重新转推（忽略 digest 跳过检查）'
+        type: boolean
+        default: false
 
 env:
   TZ: Asia/Shanghai
+  # 固定 skopeo 版本（容器执行）；升级时只改这一处
+  SKOPEO_IMAGE: quay.io/skopeo/stable:v1.25.1
+  # skopeo copy 单镜像内并行拷贝的 blob 数
+  PARALLEL_COPIES: 6
 
 permissions:
   contents: write
@@ -42,6 +59,7 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.parse.outputs.matrix }}
     steps:
@@ -56,7 +74,7 @@ jobs:
           case "$TARGET" in
             aliyun) REGISTRY=registry.cn-beijing.aliyuncs.com ;;
             gitee)  REGISTRY=docker-hub.gitee.work ;;
-            *) echo "unknown target: $TARGET"; exit 1 ;;
+            *) echo "::error::unknown target: $TARGET"; exit 1 ;;
           esac
           echo "target: $REGISTRY / namespace: $NAMESPACE"
           items='[]'
@@ -67,48 +85,103 @@ jobs:
             [ -z "$line" ] && continue
             src="${line%%|*}"
             dst="${line#*|}"; [ "$dst" = "$src" ] && dst=""
+            # digest 引用无法推导默认 tag，必须显式写目标路径
+            if [[ "$src" == *@* ]] && [ -z "$dst" ]; then
+              echo "::error::digest 引用必须显式指定目标路径（源|目标:tag）：$line"
+              exit 1
+            fi
+            # 基本格式校验，防手误/注入
+            if [[ "$src" =~ [[:space:]$\`] ]] || [[ "$dst" =~ [[:space:]$\`] ]]; then
+              echo "::error::镜像名含非法字符（空白/\$/\`）：$line"
+              exit 1
+            fi
             if [ -z "$dst" ]; then
               repo="${src%:*}"
               dst="${repo##*/}:${src##*:}"
             fi
+            if [[ "$dst" == *://* ]]; then
+              echo "::error::目标路径不应包含 registry 前缀：$dst"
+              exit 1
+            fi
             full="$REGISTRY/$NAMESPACE/$dst"
             echo "  $src  ->  $full"
-            items=$(jq -c --arg src "$src" --arg dst "$full" --argjson idx "$idx" \
-                      '. + [{idx:$idx,src:$src,dst:$dst}]' <<< "$items")
+            items=$(jq -c --arg src "$src" --arg dst "$full" --arg orig "$line" --argjson idx "$idx" \
+                      '. + [{idx:$idx,src:$src,dst:$dst,orig:$orig}]' <<< "$items")
             idx=$((idx+1))
           done <<< "$IMAGES"
-          [ "$(jq 'length' <<< "$items")" -gt 0 ] || { echo "no valid images"; exit 1; }
+          [ "$(jq 'length' <<< "$items")" -gt 0 ] || { echo "::error::no valid images"; exit 1; }
           echo "matrix=$items" >> "$GITHUB_OUTPUT"
 
   copy:
     name: copy ${{ matrix.item.dst }}
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         item: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      TARGET: ${{ inputs.target }}
+      REGISTRY: ${{ inputs.target == 'aliyun' && 'registry.cn-beijing.aliyuncs.com' || 'docker-hub.gitee.work' }}
+      REG_USER: ${{ inputs.target == 'aliyun' && secrets.DOCKER_HUB_USERNAME || secrets.DOCKER_HUB_USERNAME_OSC }}
+      REG_PWD: ${{ inputs.target == 'aliyun' && secrets.DOCKER_HUB_PWD || secrets.DOCKER_HUB_PWD_OSC }}
+      DEST_CREDS: ${{ inputs.target == 'aliyun' && format('{0}:{1}', secrets.DOCKER_HUB_USERNAME, secrets.DOCKER_HUB_PWD) || format('{0}:{1}', secrets.DOCKER_HUB_USERNAME_OSC, secrets.DOCKER_HUB_PWD_OSC) }}
     steps:
-      - name: Login target registry
-        uses: docker/login-action@v1
-        with:
-          registry: ${{ inputs.target == 'aliyun' && secrets.DOCKER_REGISTRY || secrets.DOCKER_REGISTRY_OSC }}
-          username: ${{ inputs.target == 'aliyun' && secrets.DOCKER_HUB_USERNAME || secrets.DOCKER_HUB_USERNAME_OSC }}
-          password: ${{ inputs.target == 'aliyun' && secrets.DOCKER_HUB_PWD || secrets.DOCKER_HUB_PWD_OSC }}
+      - name: Validate registry credentials
+        run: |
+          set -euo pipefail
+          if [ -z "${REG_USER:-}" ] || [ -z "${REG_PWD:-}" ]; then
+            echo "::error::目标仓库 secrets 未配置或为空（target=$TARGET，检查 DOCKER_HUB_USERNAME*/DOCKER_HUB_PWD*）"
+            exit 1
+          fi
+          docker pull "$SKOPEO_IMAGE"
+          # 提前登录验证，认证失败立即暴露原因（不再表现为 0 秒静默失败）
+          docker run --rm "$SKOPEO_IMAGE" login "$REGISTRY" \
+            --username "$REG_USER" --password "$REG_PWD"
+
+      - name: Check if already synced
+        id: check
+        if: ${{ ! inputs.force }}
+        env:
+          SRC: ${{ matrix.item.src }}
+          DST: ${{ matrix.item.dst }}
+        run: |
+          # 比对源/目标 manifest 原始字节 digest，一致则跳过整个拷贝
+          src_sum=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw "docker://$SRC" 2>/dev/null | sha256sum | cut -d' ' -f1 || true)
+          if [ -z "$src_sum" ]; then
+            echo "::warning::无法读取源镜像 $SRC，按未同步处理（拷贝阶段会再次报错）"
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          dst_sum=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$DST" 2>/dev/null | sha256sum | cut -d' ' -f1 || true)
+          if [ -n "$dst_sum" ] && [ "$src_sum" = "$dst_sum" ]; then
+            echo "源/目标 manifest 一致（sha256:$src_sum），跳过转推"
+            echo "synced=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+          fi
+        # 注意：历史上经 --format v2s2 兜底推送的镜像 manifest 字节不同，会被判定为未同步而重拷（结果仍正确）
 
       - name: Skopeo copy (all architectures)
         id: copy
+        if: steps.check.outputs.synced != 'true'
         continue-on-error: true
+        env:
+          SRC: ${{ matrix.item.src }}
+          DST: ${{ matrix.item.dst }}
         run: |
           start=$(date +%s)
-          if ! skopeo copy --all --retry-times 3 \
-                 docker://${{ matrix.item.src }} \
-                 docker://${{ matrix.item.dst }} 2>&1 | tee /tmp/skopeo.log; then
+          if ! docker run --rm "$SKOPEO_IMAGE" copy --all --retry-times 3 \
+                 --image-parallel-copies "$PARALLEL_COPIES" \
+                 --dest-creds "$DEST_CREDS" \
+                 "docker://$SRC" "docker://$DST" 2>&1 | tee /tmp/skopeo.log; then
             if grep -q 'unknown manifest class' /tmp/skopeo.log; then
               echo "::warning::目标仓库不接受 OCI attestation 清单，改用 --format v2s2 重试（丢弃 attestations，镜像内容不变）"
-              skopeo copy --all --format v2s2 --retry-times 3 \
-                docker://${{ matrix.item.src }} \
-                docker://${{ matrix.item.dst }}
+              docker run --rm "$SKOPEO_IMAGE" copy --all --format v2s2 --retry-times 3 \
+                --image-parallel-copies "$PARALLEL_COPIES" \
+                --dest-creds "$DEST_CREDS" \
+                "docker://$SRC" "docker://$DST"
             else
               exit 1
             fi
@@ -119,8 +192,10 @@ jobs:
         id: inspect
         if: steps.copy.outcome == 'success'
         continue-on-error: true
+        env:
+          DST: ${{ matrix.item.dst }}
         run: |
-          archs=$(skopeo inspect --raw docker://${{ matrix.item.dst }} | \
+          archs=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$DST" | \
             jq -r 'if .manifests then ([.manifests[].platform.architecture] | unique | join(",")) else "single-arch" end')
           echo "architectures: $archs"
           echo "archs=$archs" >> "$GITHUB_OUTPUT"
@@ -130,18 +205,25 @@ jobs:
         env:
           SRC: ${{ matrix.item.src }}
           DST: ${{ matrix.item.dst }}
+          ORIG: ${{ matrix.item.orig }}
           IDX: ${{ matrix.item.idx }}
+          SYNCED: ${{ steps.check.outputs.synced }}
           COPY_OUTCOME: ${{ steps.copy.outcome }}
           ARCHS: ${{ steps.inspect.outputs.archs }}
           DURATION: ${{ steps.copy.outputs.duration }}
         run: |
-          status=success
-          [ "$COPY_OUTCOME" = success ] || status=failed
-          jq -n --arg src "$SRC" --arg dst "$DST" --arg status "$status" \
+          if [ "${SYNCED:-}" = "true" ]; then status=skipped
+          elif [ "$COPY_OUTCOME" = success ]; then status=success
+          else status=failed; fi
+          jq -n --arg src "$SRC" --arg dst "$DST" --arg orig "$ORIG" --arg status "$status" \
                 --arg archs "${ARCHS:-}" --arg duration "${DURATION:-0}" \
-                '{src:$src,dst:$dst,status:$status,archs:$archs,duration:($duration|tonumber)}' \
+                '{src:$src,dst:$dst,orig:$orig,status:$status,archs:$archs,duration:($duration|tonumber)}' \
              > "result-${IDX}.json"
           cat "result-${IDX}.json"
+          case "$status" in
+            success) icon=✅ ;; skipped) icon=⏭️ ;; *) icon=❌ ;;
+          esac
+          echo "- $icon \`$SRC\` → \`$DST\` — $status (${DURATION:-0}s)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload result artifact
         if: always()
@@ -152,7 +234,7 @@ jobs:
           retention-days: 7
 
       - name: Mark job status
-        if: steps.copy.outcome != 'success'
+        if: steps.copy.outcome != 'success' && steps.check.outputs.synced != 'true'
         run: exit 1
 
   record:
@@ -160,8 +242,13 @@ jobs:
     needs: [prepare, copy]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 多次运行的 record 串行执行，避免并发 push 冲突丢记录
+    concurrency:
+      group: record-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Download all results
         uses: actions/download-artifact@v4
@@ -171,6 +258,7 @@ jobs:
           merge-multiple: true
 
       - name: Build record file
+        id: build
         env:
           TARGET: ${{ inputs.target }}
           NAMESPACE: ${{ inputs.namespace }}
@@ -180,7 +268,8 @@ jobs:
           ts=$(date '+%Y%m%d-%H%M%S')
           file="records/${ts}-run${{ github.run_number }}.md"
           mkdir -p records
-          total=0; ok=0
+          total=0; ok=0; skip=0; fail=0
+          rerun=''
           {
             echo "# 镜像转推记录 run#${{ github.run_number }} ($(date '+%Y-%m-%d %H:%M:%S %Z'))"
             echo
@@ -191,18 +280,34 @@ jobs:
             echo '| 源镜像 | 目标镜像 | 状态 | 架构 | 耗时(s) |'
             echo '|---|---|---|---|---|'
           } > "$file"
-          for f in results/result-*.json; do
-            [ -e "$f" ] || continue
-            src=$(jq -r .src "$f"); dst=$(jq -r .dst "$f")
+          for f in $(ls results/result-*.json 2>/dev/null | sort -V); do
+            src=$(jq -r .src "$f"); dst=$(jq -r .dst "$f"); orig=$(jq -r .orig "$f")
             status=$(jq -r .status "$f"); archs=$(jq -r .archs "$f")
             dur=$(jq -r .duration "$f")
-            if [ "$status" = success ]; then icon=✅; ok=$((ok+1)); else icon=❌; fi
+            case "$status" in
+              success) icon=✅; ok=$((ok+1)) ;;
+              skipped) icon=⏭️; skip=$((skip+1)) ;;
+              *)       icon=❌; fail=$((fail+1)); rerun="${rerun}${orig}"$'\n' ;;
+            esac
             echo "| \`$src\` | \`$dst\` | $icon $status | $archs | $dur |" >> "$file"
             total=$((total+1))
           done
-          { echo; echo "**结果: $ok/$total 成功**"; } >> "$file"
+          {
+            echo
+            echo "**结果: ${ok}/${total} 成功（跳过 ${skip}，失败 ${fail}）**"
+          } >> "$file"
+          if [ "$fail" -gt 0 ]; then
+            {
+              echo
+              echo '失败镜像（可直接粘贴到 images 输入重跑）：'
+              echo '```'
+              printf '%s' "$rerun"
+              echo '```'
+            } >> "$file"
+            printf '%s' "$rerun" > rerun-images.txt
+          fi
           # 更新索引（新记录插在表头之后）
-          idxline="- [$(date '+%Y-%m-%d %H:%M') run#${{ github.run_number }}](${file}) — \`$TARGET/$NAMESPACE\` — $ok/$total 成功"
+          idxline="- [$(date '+%Y-%m-%d %H:%M') run#${{ github.run_number }}](${file}) — \`$TARGET/$NAMESPACE\` — ✅${ok} ⏭️${skip} ❌${fail}"
           if [ -f records/index.md ]; then
             { head -n 2 records/index.md; echo "$idxline"; tail -n +3 records/index.md; } > records/index.new
             mv records/index.new records/index.md
@@ -211,11 +316,35 @@ jobs:
           fi
           echo "===== 记录内容 ====="
           cat "$file"
+          # 完整记录同步到 step summary，免翻文件
+          cat "$file" >> "$GITHUB_STEP_SUMMARY"
+          echo "fail=$fail" >> "$GITHUB_OUTPUT"
+
+      - name: Upload rerun list
+        if: steps.build.outputs.fail != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rerun-images
+          path: rerun-images.txt
+          retention-days: 30
 
       - name: Commit and push record
+        env:
+          BRANCH: ${{ github.ref_name }}
         run: |
+          set -uo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add records/
           git commit -m "docs: 转推记录 run#${{ github.run_number }} [skip ci]" || echo "nothing to commit"
-          git push
+          # concurrency 已串行化 record 任务；rebase+重试兜底跨工作流的极端并发
+          for i in 1 2 3; do
+            if git pull --rebase -X theirs origin "$BRANCH" && git push origin "HEAD:$BRANCH"; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            echo "::warning::push 失败，第 $i 次重试"
+            sleep $((i*3))
+          done
+          echo "::error::记录推送失败（转推本身已完成，结果见本任务日志与 artifact）"
+          exit 1
