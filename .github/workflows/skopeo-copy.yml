@@ -11,6 +11,7 @@
 #
 # 优化点：
 #   - skopeo 固定为 quay.io/skopeo/stable:v1.25.1（容器内执行，版本可控），blob 并行拷贝
+#   - skopeo 镜像经 actions/cache 按版本缓存，每个 job 秒级加载（不再每次现拉，省 ~8-10s）
 #   - 拷贝前比对源/目标 manifest digest，一致则跳过（⏭️ skipped），重跑省时
 #   - 拷贝前显式校验目标仓库 secrets 并 skopeo login，认证问题立即报出原因
 #   - 目标拒收 OCI attestation（日志含 unknown manifest class）时，自动改用
@@ -52,6 +53,8 @@ env:
   TZ: Asia/Shanghai
   # 固定 skopeo 版本（容器执行）；升级时只改这一处
   SKOPEO_IMAGE: quay.io/skopeo/stable:v1.25.1
+  # skopeo 镜像在 actions/cache 的 key（key 不允许冒号），升级时与上一行同步改
+  SKOPEO_VER: v1.25.1
   # skopeo copy 单镜像内并行拷贝的 blob 数
   PARALLEL_COPIES: 6
 
@@ -130,6 +133,25 @@ jobs:
       REG_PWD: ${{ inputs.target == 'aliyun' && secrets.DOCKER_HUB_PWD || secrets.DOCKER_HUB_PWD_OSC }}
       DEST_CREDS: ${{ inputs.target == 'aliyun' && format('{0}:{1}', secrets.DOCKER_HUB_USERNAME, secrets.DOCKER_HUB_PWD) || format('{0}:{1}', secrets.DOCKER_HUB_USERNAME_OSC, secrets.DOCKER_HUB_PWD_OSC) }}
     steps:
+      # skopeo 镜像按版本缓存，避免每个 matrix job 都重新 pull（省 ~8-10s）
+      - uses: actions/cache@v4
+        id: skopeo-cache
+        with:
+          path: /tmp/skopeo-image.tar
+          key: skopeo-${{ env.SKOPEO_VER }}
+
+      - name: Prepare skopeo image
+        run: |
+          set -euo pipefail
+          if [ -s /tmp/skopeo-image.tar ]; then
+            echo "skopeo 镜像缓存命中（${SKOPEO_VER}），直接加载"
+            docker load -i /tmp/skopeo-image.tar
+          else
+            echo "skopeo 镜像缓存未命中，拉取 $SKOPEO_IMAGE 并保存供后续运行复用"
+            docker pull "$SKOPEO_IMAGE"
+            docker save "$SKOPEO_IMAGE" -o /tmp/skopeo-image.tar
+          fi
+
       - name: Validate registry credentials
         run: |
           set -euo pipefail
@@ -137,7 +159,6 @@ jobs:
             echo "::error::目标仓库 secrets 未配置或为空（target=$TARGET，检查 DOCKER_HUB_USERNAME*/DOCKER_HUB_PWD*）"
             exit 1
           fi
-          docker pull "$SKOPEO_IMAGE"
           # 提前登录验证，认证失败立即暴露原因（不再表现为 0 秒静默失败）
           docker run --rm "$SKOPEO_IMAGE" login "$REGISTRY" \
             --username "$REG_USER" --password "$REG_PWD"
@@ -174,17 +195,25 @@ jobs:
             echo "synced=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # 集合一致后逐个校验子 manifest 可达，防止 list 悬空（子 manifest 被删）被误判为已同步
+          # 集合一致后逐个校验子 manifest 可达（并行，省 ~6-8s），防止 list 悬空被误判为已同步
           if printf '%s' "$dst_raw" | jq -e '.manifests' >/dev/null 2>&1; then
             # 引用必须去掉 tag：skopeo 不支持 "repo:tag@digest" 混合引用，会解析报错
             dst_repo="${DST%%@*}"; dst_repo="${dst_repo%:*}"
+            missing=$(mktemp)
+            : > "$missing"
+            check_child() {
+              docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" \
+                "docker://$dst_repo@$1" >/dev/null 2>&1 || echo "$1" >> "$missing"
+            }
             for d in $(printf '%s' "$dst_raw" | jq -r '.manifests[] | select(.platform != null and .platform.architecture != "unknown") | .digest'); do
-              if ! docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$DEST_CREDS" "docker://$dst_repo@$d" >/dev/null 2>&1; then
-                echo "::warning::目标 manifest list 的子 manifest 缺失（$d），按未同步处理"
-                echo "synced=false" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
+              check_child "$d" &
             done
+            wait || true
+            if [ -s "$missing" ]; then
+              echo "::warning::目标 manifest list 的子 manifest 缺失（$(tr '\n' ' ' < "$missing")），按未同步处理"
+              echo "synced=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
           echo "源/目标平台 manifest 集合一致（$src_sum），跳过转推"
           echo "synced=true" >> "$GITHUB_OUTPUT"
@@ -224,16 +253,32 @@ jobs:
                 *)   src_repo="${SRC%:*}" ;;
               esac
               tmp_refs=()
+              logdir=$(mktemp -d)
+              pids=()
               for p in "${platforms[@]}"; do
                 arch="${p%%@*}"
                 d="${p#*@}"
-                tmp="docker://$DST.synctmp-$arch"
-                echo "  拷贝平台 $arch ($d) -> 临时 tag"
+                echo "  启动平台 $arch ($d) 拷贝 -> 临时 tag"
+                # 各平台独立并行拷贝（不同 tag、互不依赖），日志分流避免交错
                 docker run --rm "$SKOPEO_IMAGE" copy --retry-times 3 \
                   --image-parallel-copies "$PARALLEL_COPIES" --dest-creds "$DEST_CREDS" \
-                  "docker://$src_repo@$d" "$tmp"
+                  "docker://$src_repo@$d" "docker://$DST.synctmp-$arch" >"$logdir/$arch.log" 2>&1 &
+                pids+=($!)
                 tmp_refs+=("$DST.synctmp-$arch")
               done
+              fail=0
+              for pid in "${pids[@]}"; do
+                wait "$pid" || fail=1
+              done
+              for p in "${platforms[@]}"; do
+                arch="${p%%@*}"
+                sed 's/^/    ['"$arch"'] /' "$logdir/$arch.log"
+              done
+              rm -rf "$logdir"
+              if [ "$fail" -ne 0 ]; then
+                echo "::error::部分平台拷贝失败，见上方日志"
+                exit 1
+              fi
               # docker manifest 走 docker 登录态；组 list 只引用显式给出的临时 tag，不带 attestation
               docker login "$REGISTRY" --username "$REG_USER" --password "$REG_PWD" >/dev/null
               docker manifest create "$DST" "${tmp_refs[@]}"
