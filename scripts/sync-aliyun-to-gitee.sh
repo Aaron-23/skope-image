@@ -5,7 +5,7 @@
 # 与 GitHub Actions 流水线（skopeo-copy.yml）同等语义：
 #   skopeo copy --all 直拷（保留全架构与 digest）
 #   + 源/目标 manifest digest 比对去重（-F 强制重推）
-#   + 目标拒收 OCI attestation 时自动改用逐平台 digest 重组（丢弃 attestations）
+#   + 目标拒收 OCI attestation 时自动改用逐平台 digest 直拷 + 本地组 manifest list（丢弃 attestations）
 # 适用场景：gitee 的 Actions secrets 不可用 / 一次性大批量 / 需要本机直接操作
 #
 # 依赖：docker（skopeo 在固定版本容器内执行，无需本地安装 skopeo）、jq、buildx
@@ -183,11 +183,15 @@ for p in "${PAIRS[@]}"; do
     echo "  ✅ 完成（${dur}s）"
     ok=$((ok+1))
   elif grep -q 'unknown manifest class' "$log"; then
-    echo "  ⚠️ 目标拒收 OCI attestation，改用逐平台 digest 重组（丢弃 attestations，平台与内容不变）"
-    # --format v2s2 不能用于兜底：skopeo 转换 attestation 会报 unsupported operation，必须按 digest 排除
-    digests=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$ALIYUN_CREDS" "docker://$src" | \
-      jq -r '[.manifests[] | select(.platform != null and .platform.architecture != "unknown") | .digest] | join(" ")')
-    if [ -z "$digests" ]; then
+    echo "  ⚠️ 目标拒收 OCI attestation，改用逐平台 digest 直拷 + 本地组 manifest list（丢弃 attestations，平台与内容不变）"
+    # 不能 --format v2s2（skopeo 转换 attestation 报错），也不能 buildx imagetools 按源
+    # digest 引用（会连带复制 subject 关联的 attestation，目标仓库同样拒收）
+    platforms=()
+    while IFS= read -r line; do
+      [ -n "$line" ] && platforms+=("$line")
+    done < <(docker run --rm "$SKOPEO_IMAGE" inspect --raw --creds "$ALIYUN_CREDS" "docker://$src" | \
+      jq -r '.manifests[] | select(.platform != null and .platform.architecture != "unknown") | "\(.platform.architecture)@\(.digest)"')
+    if [ "${#platforms[@]}" -eq 0 ]; then
       echo "  ❌ 源镜像 index 中无可用平台 manifest"
       fail=$((fail+1)); rerun="${rerun}${orig}"$'\n'
     else
@@ -195,17 +199,30 @@ for p in "${PAIRS[@]}"; do
         *@*) src_repo="${src%%@*}" ;;
         *)   src_repo="${src%:*}" ;;
       esac
+      tmp_refs=()
+      for p in "${platforms[@]}"; do
+        arch="${p%%@*}"
+        d="${p#*@}"
+        echo "    拷贝平台 $arch ($d) -> 临时 tag"
+        docker run --rm "$SKOPEO_IMAGE" copy --retry-times 3 \
+          --src-creds "$ALIYUN_CREDS" --dest-creds "$GITEE_CREDS" \
+          --image-parallel-copies "$PARALLEL_COPIES" \
+          "docker://$src_repo@$d" "docker://$dst.synctmp-$arch"
+        tmp_refs+=("$dst.synctmp-$arch")
+      done
       docker login "$GITEE_REGISTRY" --username "${GITEE_CREDS%%:*}" --password "${GITEE_CREDS#*:}" >/dev/null
-      # shellcheck disable=SC2086
-      if docker buildx imagetools create --tag "$dst" \
-           $(for d in $digests; do printf ' %s@%s' "$src_repo" "$d"; done); then
+      if docker manifest create "$dst" "${tmp_refs[@]}" && docker manifest push "$dst"; then
         dur=$((SECONDS-start))
         echo "  ✅ 完成（逐平台重组，${dur}s）"
         ok=$((ok+1))
       else
-        echo "  ❌ 逐平台重组也失败（详见上方日志）"
+        echo "  ❌ manifest list 组包/推送失败（详见上方日志）"
         fail=$((fail+1)); rerun="${rerun}${orig}"$'\n'
       fi
+      for t in "${tmp_refs[@]}"; do
+        docker run --rm "$SKOPEO_IMAGE" delete --creds "$GITEE_CREDS" "docker://$t" \
+          || echo "  ⚠️ 临时 tag 清理失败（可手动删除）: $t"
+      done
     fi
   else
     echo "  ❌ 失败（详见上方日志）"

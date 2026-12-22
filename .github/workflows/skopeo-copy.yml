@@ -14,7 +14,7 @@
 #   - 拷贝前比对源/目标 manifest digest，一致则跳过（⏭️ skipped），重跑省时
 #   - 拷贝前显式校验目标仓库 secrets 并 skopeo login，认证问题立即报出原因
 #   - 目标拒收 OCI attestation（日志含 unknown manifest class）时，自动改用
-#     逐平台 digest 重组 manifest list 重试（丢弃 attestations，平台与内容不变）
+#     逐平台 digest 直拷 + 本地组 manifest list 重试（丢弃 attestations，平台与内容不变）
 #   - 失败镜像自动生成"可直接粘贴重跑"的列表（step summary + artifact + 记录文件）
 #   - record 任务串行化 + push 前 rebase 重试，并发运行不会丢失记录
 #
@@ -173,7 +173,7 @@ jobs:
           else
             echo "synced=false" >> "$GITHUB_OUTPUT"
           fi
-        # 注意：历史上经 --format v2s2 兜底推送的镜像 manifest 字节不同，会被判定为未同步而重拷（结果仍正确）
+        # 注意：经逐平台重组兜底推送的镜像 manifest list 字节与源不同，digest 比对会判为未同步而重拷（结果仍正确）
 
       - name: Skopeo copy (all architectures)
         id: copy
@@ -192,13 +192,16 @@ jobs:
                  --dest-creds "$DEST_CREDS" \
                  "docker://$SRC" "docker://$DST" 2>&1 | tee /tmp/skopeo.log; then
             if grep -q 'unknown manifest class' /tmp/skopeo.log; then
-              echo "::warning::目标拒收 OCI attestation，改用逐平台 digest 重组 manifest list（丢弃 attestations，平台与内容不变）"
-              # 从源 index 筛出真实平台 manifest（attestation 的平台是 unknown/unknown）；
-              # 不能用 --format v2s2 兜底——skopeo 转换 attestation 会报
-              # "unsupported image-specific operation on artifact"，必须按 digest 引用排除
-              digests=$(docker run --rm "$SKOPEO_IMAGE" inspect --raw "docker://$SRC" | \
-                jq -r '[.manifests[] | select(.platform != null and .platform.architecture != "unknown") | .digest] | join(" ")')
-              if [ -z "$digests" ]; then
+              echo "::warning::目标拒收 OCI attestation，改用逐平台 digest 直拷 + 本地组 manifest list（丢弃 attestations，平台与内容不变）"
+              # attestation 的平台是 unknown/unknown，按平台筛出真实 manifest 逐个 digest 直拷；
+              # 不能用 --format v2s2（skopeo 转换 attestation 报错），也不能用 buildx imagetools
+              # create 按源 digest 引用（它会连带复制 subject 关联的 attestation，阿里云拒收）
+              platforms=()
+              while IFS= read -r line; do
+                [ -n "$line" ] && platforms+=("$line")
+              done < <(docker run --rm "$SKOPEO_IMAGE" inspect --raw "docker://$SRC" | \
+                jq -r '.manifests[] | select(.platform != null and .platform.architecture != "unknown") | "\(.platform.architecture)@\(.digest)"')
+              if [ "${#platforms[@]}" -eq 0 ]; then
                 echo "::error::源镜像 index 中无可用平台 manifest"
                 exit 1
               fi
@@ -206,11 +209,26 @@ jobs:
                 *@*) src_repo="${SRC%%@*}" ;;
                 *)   src_repo="${SRC%:*}" ;;
               esac
-              # buildx imagetools 走 docker 登录态；逐个 digest 引用，天然排除 attestation
+              tmp_refs=()
+              for p in "${platforms[@]}"; do
+                arch="${p%%@*}"
+                d="${p#*@}"
+                tmp="docker://$DST.synctmp-$arch"
+                echo "  拷贝平台 $arch ($d) -> 临时 tag"
+                docker run --rm "$SKOPEO_IMAGE" copy --retry-times 3 \
+                  --image-parallel-copies "$PARALLEL_COPIES" --dest-creds "$DEST_CREDS" \
+                  "docker://$src_repo@$d" "$tmp"
+                tmp_refs+=("$DST.synctmp-$arch")
+              done
+              # docker manifest 走 docker 登录态；组 list 只引用显式给出的临时 tag，不带 attestation
               docker login "$REGISTRY" --username "$REG_USER" --password "$REG_PWD" >/dev/null
-              # shellcheck disable=SC2086
-              docker buildx imagetools create --tag "$DST" \
-                $(for d in $digests; do printf ' %s@%s' "$src_repo" "$d"; done)
+              docker manifest create "$DST" "${tmp_refs[@]}"
+              docker manifest push "$DST"
+              # 清理临时 tag（清理失败仅告警，不影响已推送结果）
+              for t in "${tmp_refs[@]}"; do
+                docker run --rm "$SKOPEO_IMAGE" delete --creds "$DEST_CREDS" "docker://$t" \
+                  || echo "::warning::临时 tag 清理失败（可手动删除）: $t"
+              done
             else
               exit 1
             fi
