@@ -2,6 +2,10 @@
 
 基于 GitHub Actions 的镜像转推 / 多架构构建仓库。
 
+[![Skopeo copy images (Multi architecture)](https://github.com/Aaron-23/skope-image/actions/workflows/skopeo-copy.yml/badge.svg)](https://github.com/Aaron-23/skope-image/actions/workflows/skopeo-copy.yml)
+[![Build images-ali(Multi architecture)](https://github.com/Aaron-23/skope-image/actions/workflows/docker-image.yml/badge.svg)](https://github.com/Aaron-23/skope-image/actions/workflows/docker-image.yml)
+[![Build images-osc(Multi architecture)](https://github.com/Aaron-23/skope-image/actions/workflows/build-images.yml/badge.svg)](https://github.com/Aaron-23/skope-image/actions/workflows/build-images.yml)
+
 ## Skopeo copy images（推荐：多镜像批量转推）
 
 Actions → **Skopeo copy images (Multi architecture)** → Run workflow：
@@ -62,5 +66,3 @@ quay.io/prometheus/node-exporter:v1.13.1
 - `build-images.yml` → docker-hub.gitee.work（Build images-osc）
 
 仅当需要重建镜像（如追加层）时使用；纯转推请用上面的 skopeo 流水线。
-
-[![Build images-ali(Multi architecture)](https://github.com/Aaron-23/skope-image/actions/workflows/docker-image.yml/badge.svg)](https://github.com/Aaron-23/skope-image/actions/workflows/docker-image.yml)
