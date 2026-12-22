@@ -219,10 +219,9 @@ for p in "${PAIRS[@]}"; do
         echo "  ❌ manifest list 组包/推送失败（详见上方日志）"
         fail=$((fail+1)); rerun="${rerun}${orig}"$'\n'
       fi
-      for t in "${tmp_refs[@]}"; do
-        docker run --rm "$SKOPEO_IMAGE" delete --creds "$GITEE_CREDS" "docker://$t" \
-          || echo "  ⚠️ 临时 tag 清理失败（可手动删除）: $t"
-      done
+      # 临时 tag 必须保留！skopeo delete 删的是子 manifest 本体而非仅 tag，
+      # 删了会让 manifest list 的 digest 引用悬空（docker pull 报 manifest unknown）。
+      # *.synctmp-<arch> 是保活子 manifest 的引用，勿删。
     fi
   else
     echo "  ❌ 失败（详见上方日志）"

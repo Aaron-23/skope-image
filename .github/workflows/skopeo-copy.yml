@@ -224,11 +224,9 @@ jobs:
               docker login "$REGISTRY" --username "$REG_USER" --password "$REG_PWD" >/dev/null
               docker manifest create "$DST" "${tmp_refs[@]}"
               docker manifest push "$DST"
-              # 清理临时 tag（清理失败仅告警，不影响已推送结果）
-              for t in "${tmp_refs[@]}"; do
-                docker run --rm "$SKOPEO_IMAGE" delete --creds "$DEST_CREDS" "docker://$t" \
-                  || echo "::warning::临时 tag 清理失败（可手动删除）: $t"
-              done
+              # 注意：临时 tag 必须保留！skopeo delete 删的是子 manifest 本体而非仅 tag，
+              # 删了之后 manifest list 的 digest 引用悬空，docker pull 报 manifest unknown。
+              # *.synctmp-<arch> 是保活子 manifest 的引用，清理它们 = 破坏镜像。
             else
               exit 1
             fi
